@@ -1,16 +1,13 @@
-
 package com.example.ticiprompttv
 
 import android.app.Activity
 import android.content.Intent
-import android.database.Cursor
-import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
+import android.provider.OpenableColumns
 
 class MainActivity : Activity() {
 
@@ -18,7 +15,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_IMPORT_TEXT = 4101
-        private const val PREFS_NAME = "teleprompter"
+        private const val PREFS_NAME = "teleprompter_data"
         private const val KEY_LAST_TEXT = "last_text"
         private const val KEY_LAST_NAME = "last_name"
     }
@@ -39,21 +36,30 @@ class MainActivity : Activity() {
             )
 
         promptView = PromptView(this)
-        promptView.onExitConfirmed = { finish() }
-        promptView.onImportRequested = { openTextPicker() }
 
-        setContentView(promptView)
-        promptView.requestFocus()
+        promptView.onExitConfirmed = {
+            finish()
+        }
 
-        // 启动时恢复上次保存的稿件
-        val savedText = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getString(KEY_LAST_TEXT, null)
+        promptView.onImportRequested = {
+            openTextPicker()
+        }
+
+        // 启动时恢复上次导入的稿件
+        val savedText = getSharedPreferences(
+            PREFS_NAME,
+            MODE_PRIVATE
+        ).getString(KEY_LAST_TEXT, null)
 
         if (!savedText.isNullOrBlank()) {
             promptView.setPromptText(savedText)
         }
+
+        setContentView(promptView)
+        promptView.requestFocus()
     }
 
+    // 打开系统文件选择器
     private fun openTextPicker() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -63,17 +69,54 @@ class MainActivity : Activity() {
         try {
             startActivityForResult(intent, REQUEST_IMPORT_TEXT)
         } catch (e: Exception) {
-            // 部分电视系统不支持 OPEN_DOCUMENT，尝试备用选择方式
+            // 如果系统不支持 OPEN_DOCUMENT，则尝试 GET_CONTENT
             try {
-                val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
+                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "text/plain"
                 }
-                startActivityForResult(fallback, REQUEST_IMPORT_TEXT)
+
+                startActivityForResult(
+                    fallbackIntent,
+                    REQUEST_IMPORT_TEXT
+                )
             } catch (e2: Exception) {
-                Toast.makeText(this, "无法打开文件选择器", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this,
+                    "无法打开文件选择器",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
+    }
+
+    // 获取文件名称
+    private fun getFileName(uri: android.net.Uri): String {
+        var result = "导入稿件"
+
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(
+                        OpenableColumns.DISPLAY_NAME
+                    )
+
+                    if (index >= 0) {
+                        result = cursor.getString(index) ?: result
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            // 获取不到文件名时使用默认名称
+        }
+
+        return result
     }
 
     @Suppress("DEPRECATION")
@@ -84,79 +127,98 @@ class MainActivity : Activity() {
     ) {
         super.onActivityResult(requestCode, resultCode, data)
 
-        if (requestCode != REQUEST_IMPORT_TEXT ||
-            resultCode != Activity.RESULT_OK
-        ) return
+        if (requestCode != REQUEST_IMPORT_TEXT) return
 
-        val uri: Uri = data?.data ?: return
+        if (resultCode != Activity.RESULT_OK) {
+            Toast.makeText(
+                this,
+                "已取消导入",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val uri = data?.data
+
+        if (uri == null) {
+            Toast.makeText(
+                this,
+                "没有获取到文件",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
 
         try {
-            val text = contentResolver.openInputStream(uri)?.use { input ->
-                input.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            } ?: throw Exception("无法读取文件")
+            // 读取U盘TXT文件，按UTF-8编码
+            val importedText = contentResolver
+                .openInputStream(uri)
+                ?.bufferedReader(Charsets.UTF_8)
+                ?.use { it.readText() }
+                ?: throw Exception("无法读取文件")
 
-            val cleanText = text.removePrefix("\uFEFF")
+            // 去掉UTF-8 BOM
+            val cleanText = importedText.removePrefix("\uFEFF")
 
             if (cleanText.isBlank()) {
-                Toast.makeText(this, "这个 TXT 文件没有内容", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    this,
+                    "文件内容为空",
+                    Toast.LENGTH_LONG
+                ).show()
                 return
             }
 
-            // 先完整读取成功，再更新当前稿件和本地保存
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                .edit()
+            val fileName = getFileName(uri)
+
+            // 先保存到电视本地，再更新阅读界面
+            val saved = getSharedPreferences(
+                PREFS_NAME,
+                MODE_PRIVATE
+            ).edit()
                 .putString(KEY_LAST_TEXT, cleanText)
-                .putString(KEY_LAST_NAME, getFileName(uri))
-                .apply()
+                .putString(KEY_LAST_NAME, fileName)
+                .commit()
+
+            if (!saved) {
+                Toast.makeText(
+                    this,
+                    "本地保存失败，请检查电视存储空间",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
 
             promptView.setPromptText(cleanText)
 
-            Toast.makeText(this, "稿件导入成功", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                "导入成功：$fileName",
+                Toast.LENGTH_LONG
+            ).show()
 
         } catch (e: Exception) {
             Toast.makeText(
                 this,
-                "导入失败，请检查 TXT 文件",
+                "导入失败：" + (e.message ?: "文件读取错误"),
                 Toast.LENGTH_LONG
             ).show()
         }
     }
 
-    private fun getFileName(uri: Uri): String {
-        var name = "导入的稿件"
+    override fun onKeyDown(
+        keyCode: Int,
+        event: KeyEvent?
+    ): Boolean {
 
-        var cursor: Cursor? = null
-        try {
-            cursor = contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null
-            )
-
-            if (cursor != null && cursor.moveToFirst()) {
-                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (index >= 0) {
-                    name = cursor.getString(index) ?: name
-                }
-            }
-        } catch (_: Exception) {
-        } finally {
-            cursor?.close()
-        }
-
-        return name
-    }
-
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         when (keyCode) {
             KeyEvent.KEYCODE_BACK -> {
                 promptView.showExitConfirmation()
                 return true
             }
 
-            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_SETTINGS -> {
+            KeyEvent.KEYCODE_MENU,
+            KeyEvent.KEYCODE_SETTINGS -> {
                 promptView.toggleMenu()
                 return true
             }
@@ -203,11 +265,17 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (::promptView.isInitialized) promptView.resumeScroll()
+
+        if (::promptView.isInitialized) {
+            promptView.resumeScroll()
+        }
     }
 
     override fun onPause() {
-        if (::promptView.isInitialized) promptView.pauseScroll()
+        if (::promptView.isInitialized) {
+            promptView.pauseScroll()
+        }
+
         super.onPause()
     }
 }

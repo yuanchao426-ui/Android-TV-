@@ -2,6 +2,7 @@
 package com.example.ticiprompttv
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
@@ -56,35 +57,49 @@ class MainActivity : Activity() {
         promptView.requestFocus()
     }
 
-    // 使用通用文件类型，避免电视文件管理器隐藏TXT文件
+    // 第一种方式：系统文档选择器
     private fun openTextPicker() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-
         try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+
             startActivityForResult(intent, REQUEST_IMPORT_TEXT)
+
         } catch (e: Exception) {
-            openFallbackPicker()
+            openFallbackPicker(e)
         }
     }
 
-    private fun openFallbackPicker() {
+    // 第二种方式：通用文件选择器
+    private fun openFallbackPicker(firstError: Exception) {
         try {
             val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
             }
+
             startActivityForResult(intent, REQUEST_IMPORT_TEXT)
+
         } catch (e: Exception) {
-            Toast.makeText(
-                this, "无法打开文件选择器",
-                Toast.LENGTH_LONG
-            ).show()
+
+            AlertDialog.Builder(this)
+                .setTitle("文件选择器启动失败")
+                .setMessage(
+                    "第一种方式：\n" +
+                    firstError.javaClass.simpleName +
+                    "\n" + firstError.message +
+                    "\n\n第二种方式：\n" +
+                    e.javaClass.simpleName +
+                    "\n" + e.message
+                )
+                .setPositiveButton("确定", null)
+                .show()
         }
     }
 
+    // 获取文件名
     private fun getFileName(uri: Uri): String {
         var name = "导入稿件.txt"
 
@@ -92,30 +107,35 @@ class MainActivity : Activity() {
             contentResolver.query(
                 uri,
                 arrayOf(OpenableColumns.DISPLAY_NAME),
-                null, null, null
+                null,
+                null,
+                null
             )?.use { cursor ->
+
                 if (cursor.moveToFirst()) {
                     val index = cursor.getColumnIndex(
                         OpenableColumns.DISPLAY_NAME
                     )
+
                     if (index >= 0) {
                         name = cursor.getString(index) ?: name
                     }
                 }
             }
         } catch (e: Exception) {
-            // 文件名获取失败时使用默认名称
+            // 获取文件名失败，使用默认名称
         }
 
         return name
     }
 
-    // 优先按UTF-8解码；不符合UTF-8时尝试GB18030
+    // UTF-8优先，不符合时尝试GB18030
     private fun decodeText(bytes: ByteArray): String {
         var data = bytes
 
-        // 去掉UTF-8 BOM
-        if (data.size >= 3 &&
+        // 去除UTF-8 BOM
+        if (
+            data.size >= 3 &&
             data[0] == 0xEF.toByte() &&
             data[1] == 0xBB.toByte() &&
             data[2] == 0xBF.toByte()
@@ -132,13 +152,16 @@ class MainActivity : Activity() {
             return decoder.decode(
                 java.nio.ByteBuffer.wrap(data)
             ).toString()
+
         } catch (e: Exception) {
+
             return Charset.forName("GB18030").decode(
                 java.nio.ByteBuffer.wrap(data)
             ).toString()
         }
     }
 
+    // 文件选择结果
     @Suppress("DEPRECATION")
     override fun onActivityResult(
         requestCode: Int,
@@ -151,7 +174,8 @@ class MainActivity : Activity() {
 
         if (resultCode != Activity.RESULT_OK) {
             Toast.makeText(
-                this, "已取消导入",
+                this,
+                "已取消导入",
                 Toast.LENGTH_SHORT
             ).show()
             return
@@ -161,7 +185,8 @@ class MainActivity : Activity() {
 
         if (uri == null) {
             Toast.makeText(
-                this, "没有获取到文件",
+                this,
+                "没有获取到文件",
                 Toast.LENGTH_LONG
             ).show()
             return
@@ -171,14 +196,16 @@ class MainActivity : Activity() {
             val fileName = getFileName(uri)
 
             // 只接受TXT文件
-            if (!fileName.lowercase().endsWith(".txt")) {
+            if (!fileName.toLowerCase().endsWith(".txt")) {
                 Toast.makeText(
-                    this, "请选择TXT格式的文案文件",
+                    this,
+                    "请选择TXT格式的文案文件",
                     Toast.LENGTH_LONG
                 ).show()
                 return
             }
 
+            // 读取文件
             val bytes = contentResolver
                 .openInputStream(uri)
                 ?.use { it.readBytes() }
@@ -188,7 +215,8 @@ class MainActivity : Activity() {
 
             if (cleanText.isBlank()) {
                 Toast.makeText(
-                    this, "文件内容为空",
+                    this,
+                    "文件内容为空",
                     Toast.LENGTH_LONG
                 ).show()
                 return
@@ -196,7 +224,8 @@ class MainActivity : Activity() {
 
             // 保存到电视本地
             val saved = getSharedPreferences(
-                PREFS_NAME, MODE_PRIVATE
+                PREFS_NAME,
+                MODE_PRIVATE
             ).edit()
                 .putString(KEY_LAST_TEXT, cleanText)
                 .putString(KEY_LAST_NAME, fileName)
@@ -204,7 +233,8 @@ class MainActivity : Activity() {
 
             if (!saved) {
                 Toast.makeText(
-                    this, "本地保存失败，请检查存储空间",
+                    this,
+                    "本地保存失败，请检查存储空间",
                     Toast.LENGTH_LONG
                 ).show()
                 return
@@ -213,11 +243,13 @@ class MainActivity : Activity() {
             promptView.setPromptText(cleanText)
 
             Toast.makeText(
-                this, "导入成功：" + fileName,
+                this,
+                "导入成功：" + fileName,
                 Toast.LENGTH_LONG
             ).show()
 
         } catch (e: Exception) {
+
             Toast.makeText(
                 this,
                 "导入失败：" + (e.message ?: "文件读取错误"),
@@ -226,11 +258,14 @@ class MainActivity : Activity() {
         }
     }
 
+    // 遥控器按键
     override fun onKeyDown(
         keyCode: Int,
         event: KeyEvent?
     ): Boolean {
+
         when (keyCode) {
+
             KeyEvent.KEYCODE_BACK -> {
                 promptView.showExitConfirmation()
                 return true
@@ -284,6 +319,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+
         if (::promptView.isInitialized) {
             promptView.resumeScroll()
         }
@@ -293,6 +329,7 @@ class MainActivity : Activity() {
         if (::promptView.isInitialized) {
             promptView.pauseScroll()
         }
+
         super.onPause()
     }
 }

@@ -1,8 +1,8 @@
+
 package com.example.ticiprompttv
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -11,7 +11,7 @@ import android.view.View
 import android.os.Handler
 import android.os.Looper
 import java.util.Locale
-import kotlin.math.min
+import kotlin.math.ceil
 
 class PromptView(context: Context) : View(context) {
 
@@ -23,15 +23,17 @@ class PromptView(context: Context) : View(context) {
         private const val SELECTED_COLOR = 0xFF665747.toInt()
         private const val REFERENCE_COLOR = 0xFF766B5E.toInt()
 
-        // 中央阅读区目标宽度：28厘米
-        private const val READING_WIDTH_CM = 28f
+        // 50英寸、16:9电视，28厘米约占屏幕宽度25.3%
+        private const val READING_WIDTH_RATIO = 0.253f
     }
 
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = TEXT_COLOR
         textSize = 42f
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        textAlign = Paint.Align.CENTER
+
+        // 文字左对齐
+        textAlign = Paint.Align.LEFT
     }
 
     private val secondaryPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -63,7 +65,8 @@ class PromptView(context: Context) : View(context) {
         现在支持从U盘导入电脑编辑好的TXT稿件。
         导入后的稿件会保存在电视盒子本地。
 
-        阅读区域调整为屏幕中央约28厘米宽。
+        阅读区域调整为屏幕中央28厘米宽。
+        所有字幕从左向右排列。
         字幕滚动到末尾后，会自动无缝衔接开头。
 
         按遥控器OK键，可以暂停或继续滚动。
@@ -110,32 +113,41 @@ class PromptView(context: Context) : View(context) {
         isFocusableInTouchMode = true
     }
 
-    // 计算中央阅读区宽度，目标为28厘米
+    // 获取阅读区左右边界
+    private fun getReadingLeft(): Float {
+        val readingWidth = getReadingWidth()
+        return (width - readingWidth) / 2f
+    }
+
+    private fun getReadingRight(): Float {
+        return getReadingLeft() + getReadingWidth()
+    }
+
+    // 50英寸16:9屏幕，按实际View宽度计算28厘米
     private fun getReadingWidth(): Float {
         if (width <= 0) return 0f
 
-        val xdpi = resources.displayMetrics.xdpi
-
-        val physicalWidth = if (xdpi > 50f && xdpi < 1000f) {
-            READING_WIDTH_CM * xdpi / 2.54f
-        } else {
-            width * 0.72f
-        }
-
-        return min(physicalWidth, width * 0.92f)
+        return (width * READING_WIDTH_RATIO)
+            .coerceAtMost(width.toFloat())
     }
 
-    // 根据阅读区宽度重新排版
+    // 根据阅读区宽度自动换行
     private fun rebuildLines() {
         if (width <= 0) return
 
         lines.clear()
 
         val maxWidth = getReadingWidth()
+
         if (maxWidth <= 0f) return
 
-        for (paragraph in sourceText.split("\n")) {
-            if (paragraph.isBlank()) {
+        val normalizedText = sourceText
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+
+        for (paragraph in normalizedText.split("\n")) {
+
+            if (paragraph.isEmpty()) {
                 lines.add("")
                 continue
             }
@@ -145,7 +157,8 @@ class PromptView(context: Context) : View(context) {
             for (ch in paragraph) {
                 val candidate = current + ch
 
-                if (current.isNotEmpty() &&
+                if (
+                    current.isNotEmpty() &&
                     textPaint.measureText(candidate) > maxWidth
                 ) {
                     lines.add(current)
@@ -165,14 +178,18 @@ class PromptView(context: Context) : View(context) {
         }
     }
 
-    // 导入新稿件时调用
+    // 导入新稿件
     fun setPromptText(text: String) {
         sourceText = text.removePrefix("\uFEFF")
+
         rebuildLines()
+
         scrollOffset = 0f
         running = true
+
         menuVisible = false
         handler.removeCallbacks(hideMenuRunnable)
+
         invalidate()
     }
 
@@ -183,7 +200,9 @@ class PromptView(context: Context) : View(context) {
         oldh: Int
     ) {
         super.onSizeChanged(w, h, oldw, oldh)
+
         rebuildLines()
+        scrollOffset = 0f
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -192,36 +211,57 @@ class PromptView(context: Context) : View(context) {
         canvas.drawColor(BG_COLOR)
 
         val lineHeight = textPaint.textSize * 1.7f
-        val totalHeight = (lines.size * lineHeight).coerceAtLeast(lineHeight)
 
-        // 文字在屏幕中央绘制
+        val totalHeight =
+            (lines.size * lineHeight).coerceAtLeast(lineHeight)
+
+        val left = getReadingLeft()
+        val right = getReadingRight()
+
         val centerX = width / 2f
+
+        // 字幕阅读区强制裁剪，绝不允许文字越界
+        val saveCount = canvas.save()
+
+        canvas.clipRect(
+            left,
+            0f,
+            right,
+            height.toFloat()
+        )
+
+        // 文字统一从阅读区左边缘开始
+        val startX = left
+
+        // 第一行基准位置
         val startY = height * 0.52f
 
-        // 使用两份相同内容首尾衔接，实现无缝循环
-        drawTextSequence(
-            canvas,
-            centerX,
-            startY - scrollOffset,
-            lineHeight
-        )
+        // 根据内容高度重复绘制，保证无缝循环
+        val repeatCount =
+            ceil(height / totalHeight).toInt() + 2
 
-        drawTextSequence(
-            canvas,
-            centerX,
-            startY - scrollOffset + totalHeight,
-            lineHeight
-        )
+        for (i in -1..repeatCount) {
+            val firstY =
+                startY - scrollOffset + i * totalHeight
 
-        // 参考线限制在中央阅读区范围内
+            drawTextSequence(
+                canvas,
+                startX,
+                firstY,
+                lineHeight
+            )
+        }
+
+        canvas.restoreToCount(saveCount)
+
+        // 参考线只显示在中央阅读区
         if (showReferenceLine) {
             val referenceY = height * 0.48f
-            val readingWidth = getReadingWidth()
 
             canvas.drawLine(
-                centerX - readingWidth / 2f,
+                left,
                 referenceY,
-                centerX + readingWidth / 2f,
+                right,
                 referenceY,
                 linePaint
             )
@@ -235,8 +275,9 @@ class PromptView(context: Context) : View(context) {
             drawExitDialog(canvas)
         }
 
-        // 无缝循环：滚动距离只在完整一轮高度内循环
+        // 无缝循环
         if (running && !exitDialogVisible) {
+
             scrollOffset += speed
 
             if (scrollOffset >= totalHeight) {
@@ -247,25 +288,35 @@ class PromptView(context: Context) : View(context) {
         }
     }
 
+    // 绘制一轮字幕
     private fun drawTextSequence(
         canvas: Canvas,
-        centerX: Float,
+        startX: Float,
         firstY: Float,
         lineHeight: Float
     ) {
         var y = firstY
 
         for (line in lines) {
+
             if (y > -lineHeight && y < height + lineHeight) {
+
                 if (line.isNotEmpty()) {
-                    canvas.drawText(line, centerX, y, textPaint)
+                    canvas.drawText(
+                        line,
+                        startX,
+                        y,
+                        textPaint
+                    )
                 }
             }
+
             y += lineHeight
         }
     }
 
     private fun drawMenu(canvas: Canvas) {
+
         val panel = RectF(
             width * 0.16f,
             height * 0.34f,
@@ -278,10 +329,13 @@ class PromptView(context: Context) : View(context) {
 
         val topPadding = 18f
         val bottomPadding = 38f
+
         val rowHeight =
-            (panel.height() - topPadding - bottomPadding) / menuItems.size
+            (panel.height() - topPadding - bottomPadding) /
+                menuItems.size
 
         for (i in menuItems.indices) {
+
             val top = panel.top + topPadding + i * rowHeight
 
             val row = RectF(
@@ -298,9 +352,15 @@ class PromptView(context: Context) : View(context) {
 
             val value = when (i) {
                 0 -> if (running) "播放 / 暂停" else "继续播放"
-                2 -> "滚动速度：${String.format(Locale.US, "%.2f", speed)}"
+
+                2 -> "滚动速度：${
+                    String.format(Locale.US, "%.2f", speed)
+                }"
+
                 3 -> "字体大小：${textPaint.textSize.toInt()}"
+
                 4 -> "参考线：${if (showReferenceLine) "开" else "关"}"
+
                 else -> menuItems[i]
             }
 
@@ -325,6 +385,7 @@ class PromptView(context: Context) : View(context) {
     }
 
     private fun drawExitDialog(canvas: Canvas) {
+
         canvas.drawRect(
             0f,
             0f,
@@ -385,12 +446,14 @@ class PromptView(context: Context) : View(context) {
         )
 
         panelPaint.color =
-            if (exitChoice == 0) SELECTED_COLOR else 0xFF4B4946.toInt()
+            if (exitChoice == 0) SELECTED_COLOR
+            else 0xFF4B4946.toInt()
 
         canvas.drawRoundRect(cancelRect, 10f, 10f, panelPaint)
 
         panelPaint.color =
-            if (exitChoice == 1) SELECTED_COLOR else 0xFF4B4946.toInt()
+            if (exitChoice == 1) SELECTED_COLOR
+            else 0xFF4B4946.toInt()
 
         canvas.drawRoundRect(exitRect, 10f, 10f, panelPaint)
 
@@ -402,14 +465,16 @@ class PromptView(context: Context) : View(context) {
 
         canvas.drawText(
             cancel,
-            cancelRect.centerX() - secondaryPaint.measureText(cancel) / 2f,
+            cancelRect.centerX() -
+                secondaryPaint.measureText(cancel) / 2f,
             cancelRect.centerY() + 9f,
             secondaryPaint
         )
 
         canvas.drawText(
             exit,
-            exitRect.centerX() - secondaryPaint.measureText(exit) / 2f,
+            exitRect.centerX() -
+                secondaryPaint.measureText(exit) / 2f,
             exitRect.centerY() + 9f,
             secondaryPaint
         )
@@ -436,24 +501,31 @@ class PromptView(context: Context) : View(context) {
 
     fun showExitConfirmation() {
         handler.removeCallbacks(hideMenuRunnable)
+
         exitDialogVisible = true
         exitChoice = 0
+
         invalidate()
     }
 
     fun pressOk() {
+
         if (exitDialogVisible) {
+
             if (exitChoice == 1) {
                 onExitConfirmed?.invoke()
             } else {
                 exitDialogVisible = false
                 invalidate()
             }
+
             return
         }
 
         if (menuVisible) {
+
             when (selectedMenu) {
+
                 0 -> togglePause()
 
                 1 -> {
@@ -482,6 +554,7 @@ class PromptView(context: Context) : View(context) {
             }
 
             invalidate()
+
         } else {
             togglePause()
         }
@@ -493,6 +566,7 @@ class PromptView(context: Context) : View(context) {
         if (menuVisible) {
             selectedMenu =
                 (selectedMenu - 1 + menuItems.size) % menuItems.size
+
             resetMenuTimeout()
         } else {
             changeSpeed(0.25f)
@@ -505,7 +579,9 @@ class PromptView(context: Context) : View(context) {
         if (exitDialogVisible) return
 
         if (menuVisible) {
-            selectedMenu = (selectedMenu + 1) % menuItems.size
+            selectedMenu =
+                (selectedMenu + 1) % menuItems.size
+
             resetMenuTimeout()
         } else {
             changeSpeed(-0.25f)
@@ -549,7 +625,9 @@ class PromptView(context: Context) : View(context) {
     }
 
     private fun adjustSelectedMenu(direction: Int) {
+
         when (selectedMenu) {
+
             0, 1, 5, 6 -> Unit
 
             2 -> changeSpeed(direction * 0.1f)
@@ -576,11 +654,14 @@ class PromptView(context: Context) : View(context) {
     }
 
     private fun changeFontSize(delta: Float) {
+
         textPaint.textSize =
             (textPaint.textSize + delta).coerceIn(28f, 72f)
 
         rebuildLines()
+
         scrollOffset = 0f
+
         invalidate()
     }
 
@@ -593,6 +674,7 @@ class PromptView(context: Context) : View(context) {
         if (!exitDialogVisible) {
             running = true
         }
+
         invalidate()
     }
 }

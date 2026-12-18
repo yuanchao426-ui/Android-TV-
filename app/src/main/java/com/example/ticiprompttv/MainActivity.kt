@@ -5,12 +5,12 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
+import android.os.Environment
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
-import android.provider.OpenableColumns
-import android.net.Uri
+import java.io.File
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
@@ -18,8 +18,11 @@ class MainActivity : Activity() {
 
     private lateinit var promptView: PromptView
 
+    private var fileDialog: AlertDialog? = null
+    private var currentDirectory: File? = null
+    private var downloadDirectory: File? = null
+
     companion object {
-        private const val REQUEST_IMPORT_TEXT = 4101
         private const val PREFS_NAME = "teleprompter_data"
         private const val KEY_LAST_TEXT = "last_text"
         private const val KEY_LAST_NAME = "last_name"
@@ -55,85 +58,178 @@ class MainActivity : Activity() {
 
         setContentView(promptView)
         promptView.requestFocus()
+
+        downloadDirectory = Environment.getExternalStoragePublicDirectory(
+            Environment.DIRECTORY_DOWNLOADS
+        )
     }
 
-    // 第一种方式：系统文档选择器
+    // 打开内置文件浏览器
     private fun openTextPicker() {
-        try {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-            }
 
-            startActivityForResult(intent, REQUEST_IMPORT_TEXT)
+        val directory = downloadDirectory
 
-        } catch (e: Exception) {
-            openFallbackPicker(e)
+        if (directory == null) {
+            showMessage("无法获取Download目录")
+            return
         }
+
+        if (!directory.exists()) {
+            if (!directory.mkdirs()) {
+                showMessage("Download目录不存在，且无法创建")
+                return
+            }
+        }
+
+        if (!directory.canRead()) {
+            showMessage("没有读取Download目录的权限")
+            return
+        }
+
+        currentDirectory = directory
+        showDirectory(directory)
     }
 
-    // 第二种方式：通用文件选择器
-    private fun openFallbackPicker(firstError: Exception) {
-        try {
-            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
+    // 显示文件夹内容
+    private fun showDirectory(directory: File) {
+
+        if (!directory.exists() || !directory.isDirectory) {
+            showMessage("无法打开文件夹")
+            return
+        }
+
+        val entries = directory.listFiles()
+
+        if (entries == null) {
+            showMessage("无法读取文件夹内容")
+            return
+        }
+
+        val items = ArrayList<File>()
+
+        // 先显示文件夹
+        val folders = entries.filter {
+            it.isDirectory && it.canRead()
+        }.sortedBy {
+            it.name.toLowerCase()
+        }
+
+        // 再显示TXT文件
+        val textFiles = entries.filter {
+            it.isFile &&
+            it.name.toLowerCase().endsWith(".txt")
+        }.sortedBy {
+            it.name.toLowerCase()
+        }
+
+        if (directory.absolutePath != downloadDirectory?.absolutePath) {
+            items.add(File(".."))
+        }
+
+        items.addAll(folders)
+        items.addAll(textFiles)
+
+        if (items.isEmpty()) {
+            showMessage("这个文件夹里没有TXT文件")
+            return
+        }
+
+        val labels = items.map { file ->
+
+            when {
+                file.name == ".." -> "⬆ 返回上一级"
+                file.isDirectory -> "📁  " + file.name
+                else -> "📄  " + file.name
             }
 
-            startActivityForResult(intent, REQUEST_IMPORT_TEXT)
+        }.toTypedArray()
 
-        } catch (e: Exception) {
+        val builder = AlertDialog.Builder(this)
 
-            AlertDialog.Builder(this)
-                .setTitle("文件选择器启动失败")
-                .setMessage(
-                    "第一种方式：\n" +
-                    firstError.javaClass.simpleName +
-                    "\n" + firstError.message +
-                    "\n\n第二种方式：\n" +
-                    e.javaClass.simpleName +
-                    "\n" + e.message
-                )
-                .setPositiveButton("确定", null)
-                .show()
-        }
-    }
+        builder.setTitle(
+            "选择文案\n" + directory.absolutePath
+        )
 
-    // 获取文件名
-    private fun getFileName(uri: Uri): String {
-        var name = "导入稿件.txt"
+        builder.setItems(labels) { _, which ->
 
-        try {
-            contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
+            val selected = items[which]
 
-                if (cursor.moveToFirst()) {
-                    val index = cursor.getColumnIndex(
-                        OpenableColumns.DISPLAY_NAME
+            if (selected.name == "..") {
+
+                val parent = directory.parentFile
+
+                if (parent != null &&
+                    parent.absolutePath.startsWith(
+                        downloadDirectory?.absolutePath ?: ""
                     )
-
-                    if (index >= 0) {
-                        name = cursor.getString(index) ?: name
-                    }
+                ) {
+                    currentDirectory = parent
+                    showDirectory(parent)
                 }
+
+            } else if (selected.isDirectory) {
+
+                currentDirectory = selected
+                showDirectory(selected)
+
+            } else {
+
+                importTextFile(selected)
             }
-        } catch (e: Exception) {
-            // 获取文件名失败，使用默认名称
         }
 
-        return name
+        builder.setNegativeButton("关闭", null)
+
+        fileDialog = builder.create()
+        fileDialog?.show()
     }
 
-    // UTF-8优先，不符合时尝试GB18030
+    // 读取TXT文件
+    private fun importTextFile(file: File) {
+
+        try {
+
+            val bytes = file.readBytes()
+            val cleanText = decodeText(bytes)
+
+            if (cleanText.isBlank()) {
+                showMessage("文件内容为空")
+                return
+            }
+
+            val saved = getSharedPreferences(
+                PREFS_NAME, MODE_PRIVATE
+            ).edit()
+                .putString(KEY_LAST_TEXT, cleanText)
+                .putString(KEY_LAST_NAME, file.name)
+                .commit()
+
+            if (!saved) {
+                showMessage("本地保存失败")
+                return
+            }
+
+            promptView.setPromptText(cleanText)
+
+            Toast.makeText(
+                this,
+                "导入成功：" + file.name,
+                Toast.LENGTH_LONG
+            ).show()
+
+        } catch (e: Exception) {
+
+            showMessage(
+                "读取失败：" + (e.message ?: "未知错误")
+            )
+        }
+    }
+
+    // UTF-8优先，失败时尝试GB18030
     private fun decodeText(bytes: ByteArray): String {
+
         var data = bytes
 
-        // 去除UTF-8 BOM
         if (
             data.size >= 3 &&
             data[0] == 0xEF.toByte() &&
@@ -144,6 +240,7 @@ class MainActivity : Activity() {
         }
 
         try {
+
             val decoder = Charset.forName("UTF-8")
                 .newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
@@ -161,101 +258,13 @@ class MainActivity : Activity() {
         }
     }
 
-    // 文件选择结果
-    @Suppress("DEPRECATION")
-    override fun onActivityResult(
-        requestCode: Int,
-        resultCode: Int,
-        data: Intent?
-    ) {
-        super.onActivityResult(requestCode, resultCode, data)
+    private fun showMessage(message: String) {
 
-        if (requestCode != REQUEST_IMPORT_TEXT) return
-
-        if (resultCode != Activity.RESULT_OK) {
-            Toast.makeText(
-                this,
-                "已取消导入",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
-        val uri = data?.data
-
-        if (uri == null) {
-            Toast.makeText(
-                this,
-                "没有获取到文件",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
-        try {
-            val fileName = getFileName(uri)
-
-            // 只接受TXT文件
-            if (!fileName.toLowerCase().endsWith(".txt")) {
-                Toast.makeText(
-                    this,
-                    "请选择TXT格式的文案文件",
-                    Toast.LENGTH_LONG
-                ).show()
-                return
-            }
-
-            // 读取文件
-            val bytes = contentResolver
-                .openInputStream(uri)
-                ?.use { it.readBytes() }
-                ?: throw Exception("无法读取文件")
-
-            val cleanText = decodeText(bytes)
-
-            if (cleanText.isBlank()) {
-                Toast.makeText(
-                    this,
-                    "文件内容为空",
-                    Toast.LENGTH_LONG
-                ).show()
-                return
-            }
-
-            // 保存到电视本地
-            val saved = getSharedPreferences(
-                PREFS_NAME,
-                MODE_PRIVATE
-            ).edit()
-                .putString(KEY_LAST_TEXT, cleanText)
-                .putString(KEY_LAST_NAME, fileName)
-                .commit()
-
-            if (!saved) {
-                Toast.makeText(
-                    this,
-                    "本地保存失败，请检查存储空间",
-                    Toast.LENGTH_LONG
-                ).show()
-                return
-            }
-
-            promptView.setPromptText(cleanText)
-
-            Toast.makeText(
-                this,
-                "导入成功：" + fileName,
-                Toast.LENGTH_LONG
-            ).show()
-
-        } catch (e: Exception) {
-
-            Toast.makeText(
-                this,
-                "导入失败：" + (e.message ?: "文件读取错误"),
-                Toast.LENGTH_LONG
-            ).show()
-        }
+        AlertDialog.Builder(this)
+            .setTitle("提示")
+            .setMessage(message)
+            .setPositiveButton("确定", null)
+            .show()
     }
 
     // 遥控器按键
@@ -267,6 +276,12 @@ class MainActivity : Activity() {
         when (keyCode) {
 
             KeyEvent.KEYCODE_BACK -> {
+
+                if (fileDialog?.isShowing == true) {
+                    fileDialog?.dismiss()
+                    return true
+                }
+
                 promptView.showExitConfirmation()
                 return true
             }
@@ -310,6 +325,12 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+
+        if (fileDialog?.isShowing == true) {
+            fileDialog?.dismiss()
+            return
+        }
+
         if (::promptView.isInitialized) {
             promptView.showExitConfirmation()
         } else {
@@ -326,6 +347,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+
         if (::promptView.isInitialized) {
             promptView.pauseScroll()
         }
